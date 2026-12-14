@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Public fingerprint (not a secret) of the release key. A build signed with any other key is rejected.
+      EXPECTED_SHA256: b5c045fe5978ba25b586da8349de18c3b4192945603300c8137f1f9c99e6cd10
     steps:
       - uses: actions/checkout@v4
 
@@ -25,6 +28,23 @@ jobs:
             echo "PROJECT_DIR=." >> "$GITHUB_ENV"
           fi
 
+      # The private signing key is kept in GitHub Secrets, never in the repository.
+      - name: Prepare signing key
+        env:
+          KS_B64: ${{ secrets.KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "::error::Missing signing secrets. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD and KEY_ALIAS in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/usbcast-release.p12"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/usbcast-release.p12" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$KS_ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -38,6 +58,17 @@ jobs:
       # only need a new UsbCast.zip, not an edit of this workflow.
       - name: Build APK
         run: bash "$PROJECT_DIR/ci/build.sh" "${{ github.run_number }}"
+
+      - name: Check signing key
+        run: |
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | tail -1)
+          SHA=$("$APKSIGNER" verify --print-certs "$PROJECT_DIR/out/UsbCast-build-${{ github.run_number }}.apk" | grep -i "certificate SHA-256 digest" | head -1 | awk '{print $NF}')
+          echo "APK signing key SHA-256: $SHA"
+          if [ "$SHA" != "$EXPECTED_SHA256" ]; then
+            echo "::error::The APK is NOT signed with the private release key. Nothing was published."
+            exit 1
+          fi
+          echo "Signing key OK"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
